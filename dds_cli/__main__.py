@@ -25,6 +25,7 @@ import rich_click as click
 import dds_cli
 import dds_cli.account_manager
 import dds_cli.auth
+import dds_cli.constants
 import dds_cli.data_getter
 import dds_cli.data_lister
 import dds_cli.data_putter
@@ -1770,6 +1771,26 @@ def put_data(
     show_default=True,
     help="Perform SHA-256 checksum verification after download (slower).",
 )
+@click.option(
+    "--decrypt-threads",
+    "decrypt_threads",
+    required=False,
+    type=click.IntRange(1, 32),
+    default=None,
+    help=(
+        "Max number of files to decrypt and decompress at the same time "
+        "[default: same as --num-threads]. Use 1 or 2 if the destination disk is slow."
+    ),
+)
+@click.option(
+    "--sync-interval",
+    "sync_interval_mb",
+    required=False,
+    type=click.IntRange(0, None),
+    default=dds_cli.constants.DOWNLOAD_SYNC_INTERVAL_MB,
+    show_default=True,
+    help="Write downloaded data to disk every N MiB. 0 turns it off.",
+)
 @click.pass_obj
 def get_data(
     click_ctx,
@@ -1782,6 +1803,8 @@ def get_data(
     num_threads,
     silent,
     verify_checksum,
+    decrypt_threads,
+    sync_interval_mb,
 ):
     """Download data from a project.
 
@@ -1796,6 +1819,10 @@ def get_data(
     The default number of files to download, decrypt and decompress at a time is four. This can be
     changed by altering the `--num-threads` option, but whether or not it works depends on the
     machine you are running the CLI on.
+
+    If the destination disk is slow (e.g. a network file system or a USB drive),
+    `--decrypt-threads 1` (or 2) can help: fewer files are decrypted at the same time, so the
+    disk can keep up with the running downloads.
 
     The token is valid for 7 days. Make sure your token is valid long enough for the
     delivery to finish. To avoid that a delivery fails because of an expired token, we recommend
@@ -1850,6 +1877,9 @@ def get_data(
             no_prompt=click_ctx.get("NO_PROMPT", False),
             token_path=click_ctx.get("TOKEN_PATH"),
             staging_dir=staging_dir,
+            num_threads=num_threads,
+            decrypt_threads=decrypt_threads,
+            sync_interval_mb=sync_interval_mb,
         ) as getter:
             with rich.progress.Progress(
                 "{task.description}",

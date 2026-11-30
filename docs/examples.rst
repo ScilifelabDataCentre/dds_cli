@@ -283,3 +283,21 @@ Use the ``--source`` option to specify which file or directory you want to downl
 .. seealso::
 
     In order to know which files or directories to specify with the ``--source`` option, you can first list the project contents. See :ref:`this example<data-list-contents>`. 
+
+.. _data-get-slow-disk:
+
+Download to a slow disk
+"""""""""""""""""""""""""
+
+During the download, the DDS first saves the encrypted file, and then decrypts (and decompresses) it into the destination. If the destination is slow, for example a network file system or an external USB drive, writing to it can block for a long time. The download connection is then idle, and the server may close it.
+
+Two options can help:
+
+* ``--decrypt-threads 1`` (or ``2``): decrypt fewer files at the same time than are downloaded (``--num-threads``, default 4), so the disk is less busy.
+* ``--sync-interval``: the DDS writes the downloaded data to disk every 128 MiB (default), so a single write never takes very long. Use a lower value if downloads are still cut, or ``0`` to turn it off.
+
+.. code-block:: 
+
+    dds data get --get-all --project "<Project ID>" --decrypt-threads 1
+
+If a download is cut, the DDS continues where it stopped, instead of starting the file from the beginning.

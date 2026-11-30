@@ -5,9 +5,12 @@
 ###############################################################################
 
 # Standard library
+import contextlib
 import logging
+import os
 import pathlib
 import re
+import threading
 import time
 
 # Installed
@@ -42,6 +45,10 @@ LOG = logging.getLogger(__name__)
 class DataGetter(base.DDSBaseClass):
     """Data getter class."""
 
+    # Defaults, also used by tests that create the object without __init__
+    sync_interval_mb = constants.DOWNLOAD_SYNC_INTERVAL_MB
+    decrypt_semaphore = None
+
     def __init__(
         self,
         project: str = None,
@@ -55,8 +62,16 @@ class DataGetter(base.DDSBaseClass):
         no_prompt: bool = False,
         token_path: str = None,
         staging_dir: dds_cli.directory.DDSDirectory = None,
+        num_threads: int = 4,
+        decrypt_threads: int = None,
+        sync_interval_mb: int = constants.DOWNLOAD_SYNC_INTERVAL_MB,
     ):
-        """Handle actions regarding downloading data."""
+        """Handle actions regarding downloading data.
+
+        num_threads: number of files downloaded at the same time.
+        decrypt_threads: max number of files decrypted at the same time (None = no limit).
+        sync_interval_mb: write downloaded data to disk every N MiB (0 = never).
+        """
         # Initiate DDSBaseClass to authenticate user
         super().__init__(
             project=project,
@@ -71,6 +86,8 @@ class DataGetter(base.DDSBaseClass):
         self.verify_checksum = verify_checksum
         self.silent = silent
         self.filehandler = None
+        self.sync_interval_mb = sync_interval_mb
+        self.decrypt_semaphore = self._decrypt_limit(decrypt_threads, num_threads)
 
         # Only method "get" can use the DataGetter class
         if self.method != "get":
@@ -170,59 +187,64 @@ class DataGetter(base.DDSBaseClass):
                 db_updated,
             )
 
-            LOG.debug("Beginning decryption of file '%s'...", file_name_in_db)
-            file_saved = False
-            with fe.Decryptor(
-                project_keys=self.keys,
-                peer_public=file_info["public_key"],
-                key_salt=file_info["salt"],
-                files_directory=self.dds_directory.directories["FILES"],
-            ) as decryptor:
-                streamed_chunks = decryptor.decrypt_file(
-                    infile=file_info["path_downloaded"], outfile=file
-                )
-
-                stream_to_file_func = (
-                    fc.Compressor.decompress_filechunks
-                    if file_info["compressed"]
-                    else self.filehandler.write_file
-                )
-
-                file_saved, message = stream_to_file_func(
-                    chunks=streamed_chunks,
-                    outfile=file,
+            # Limit how many files are decrypted (and checked) at the same time, so
+            # the disk is not too busy to keep up with the running downloads.
+            if self.decrypt_semaphore:
+                LOG.debug("Waiting for a free decryption slot for file '%s'.", file_name_in_db)
+            with self.decrypt_semaphore or contextlib.nullcontext():
+                LOG.debug("Beginning decryption of file '%s'...", file_name_in_db)
+                file_saved = False
+                with fe.Decryptor(
+                    project_keys=self.keys,
+                    peer_public=file_info["public_key"],
+                    key_salt=file_info["salt"],
                     files_directory=self.dds_directory.directories["FILES"],
-                )
+                ) as decryptor:
+                    streamed_chunks = decryptor.decrypt_file(
+                        infile=file_info["path_downloaded"], outfile=file
+                    )
 
-            LOG.debug("File '%s' saved? %s", file_name_in_db, file_saved)
-            if file_saved:
-                # Check file size post-decryption and post-decompression
-                expected_size = file_info["size_original"]
-                actual_size = pathlib.Path(file).stat().st_size
-                if actual_size == expected_size:
-                    LOG.debug(
-                        "Decrypted file '%s' size matches expected size: %s bytes.",
-                        file_name_in_db,
-                        expected_size,
+                    stream_to_file_func = (
+                        fc.Compressor.decompress_filechunks
+                        if file_info["compressed"]
+                        else self.filehandler.write_file
                     )
-                else:
-                    LOG.debug(
-                        "Decrypted file '%s' size mismatch: expected %s bytes, got %s bytes",
-                        file_name_in_db,
-                        expected_size,
-                        actual_size,
-                    )
-                # TODO (ina): decide on checksum verification method --
-                # this checks original, the other is generated from compressed
-                all_ok, message = (
-                    fe.Encryptor.verify_checksum(
-                        file=file,
-                        correct_checksum=file_info["checksum"],
+
+                    file_saved, message = stream_to_file_func(
+                        chunks=streamed_chunks,
+                        outfile=file,
                         files_directory=self.dds_directory.directories["FILES"],
                     )
-                    if self.verify_checksum
-                    else (True, "")
-                )
+
+                LOG.debug("File '%s' saved? %s", file_name_in_db, file_saved)
+                if file_saved:
+                    # Check file size post-decryption and post-decompression
+                    expected_size = file_info["size_original"]
+                    actual_size = pathlib.Path(file).stat().st_size
+                    if actual_size == expected_size:
+                        LOG.debug(
+                            "Decrypted file '%s' size matches expected size: %s bytes.",
+                            file_name_in_db,
+                            expected_size,
+                        )
+                    else:
+                        LOG.debug(
+                            "Decrypted file '%s' size mismatch: expected %s bytes, got %s bytes",
+                            file_name_in_db,
+                            expected_size,
+                            actual_size,
+                        )
+                    # TODO (ina): decide on checksum verification method --
+                    # this checks original, the other is generated from compressed
+                    all_ok, message = (
+                        fe.Encryptor.verify_checksum(
+                            file=file,
+                            correct_checksum=file_info["checksum"],
+                            files_directory=self.dds_directory.directories["FILES"],
+                        )
+                        if self.verify_checksum
+                        else (True, "")
+                    )
 
             dr.DataRemover.delete_tempfile(file=file_info["path_downloaded"])
 
@@ -271,6 +293,7 @@ class DataGetter(base.DDSBaseClass):
         wait = initial_wait
         retry_messages = []
         cancelled = False
+        sync_bytes = (self.sync_interval_mb or 0) * 1024 * 1024
         attempt = 0
         failures = 0  # attempts in a row without progress
         largest_size = 0  # largest size of the partial file so far
@@ -338,6 +361,7 @@ class DataGetter(base.DDSBaseClass):
                             progress.reset(task, completed=0)
 
                     with file_local.open(mode=mode) as new_file:
+                        unsynced = 0
                         for chunk in req.iter_content(chunk_size=FileSegment.SEGMENT_SIZE_CIPHER):
                             if self.service_unavailable:
                                 # Maintenance seen by another thread: stop this download.
@@ -346,6 +370,14 @@ class DataGetter(base.DDSBaseClass):
                             progress.update(task, advance=len(chunk))
                             new_file.write(chunk)
                             bytes_written += len(chunk)
+                            unsynced += len(chunk)
+                            # Write to disk regularly so the OS write cache stays small.
+                            # Otherwise a later write may block for minutes on a slow
+                            # disk, while nothing is read from the socket and the S3
+                            # proxy closes the "idle" connection.
+                            if sync_bytes and unsynced >= sync_bytes:
+                                self._sync_to_disk(new_file)
+                                unsynced = 0
 
                 if cancelled:
                     break
@@ -453,6 +485,22 @@ class DataGetter(base.DDSBaseClass):
             # Same size or larger, but the attempt still failed: don't trust it.
             cls._remove_partial(file_local, file_name_in_db)
         return 0
+
+    @staticmethod
+    def _decrypt_limit(decrypt_threads, num_threads):
+        """Return a semaphore that allows `decrypt_threads` decryptions at the same time.
+
+        None (no limit) if not set, or if it is not lower than the number of downloads.
+        """
+        if decrypt_threads and decrypt_threads < num_threads:
+            return threading.Semaphore(decrypt_threads)
+        return None
+
+    @staticmethod
+    def _sync_to_disk(file_obj):
+        """Write buffered data to disk. macOS has no fdatasync, fall back to fsync."""
+        file_obj.flush()
+        getattr(os, "fdatasync", os.fsync)(file_obj.fileno())
 
     @staticmethod
     def _partial_size(file_local):

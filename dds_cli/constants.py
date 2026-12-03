@@ -31,6 +31,11 @@ DOWNLOAD_MAX_RETRIES = 7
 DOWNLOAD_BACKOFF_FACTOR = 2
 DOWNLOAD_INITIAL_WAIT = 1  # seconds
 
+# Write downloaded data to disk every N MiB (0 = never).
+# Keeps the OS write cache small, so a single disk write does not block for minutes
+# while the network connection is idle (the S3 proxy closes idle connections).
+DOWNLOAD_SYNC_INTERVAL_MB = 16
+
 # Import these constants when using '*'
 __all__ = [
     "API_NON_JSON_RETRY_STATUS_CODES",
@@ -40,4 +45,5 @@ __all__ = [
     "DOWNLOAD_MAX_RETRIES",
     "DOWNLOAD_BACKOFF_FACTOR",
     "DOWNLOAD_INITIAL_WAIT",
+    "DOWNLOAD_SYNC_INTERVAL_MB",
 ]

@@ -34,7 +34,7 @@ DOWNLOAD_INITIAL_WAIT = 1  # seconds
 # Write downloaded data to disk every N MiB (0 = never).
 # Keeps the OS write cache small, so a single disk write does not block for minutes
 # while the network connection is idle (the S3 proxy closes idle connections).
-DOWNLOAD_SYNC_INTERVAL_MB = 128
+DOWNLOAD_SYNC_INTERVAL_MB = 16
 
 # Import these constants when using '*'
 __all__ = [

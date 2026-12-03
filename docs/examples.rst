@@ -294,7 +294,7 @@ During the download, the DDS first saves the encrypted file, and then decrypts (
 Two options can help:
 
 * ``--decrypt-threads 1`` (or ``2``): decrypt fewer files at the same time than are downloaded (``--num-threads``, default 4), so the disk is less busy.
-* ``--sync-interval``: the DDS writes the downloaded data to disk every 128 MiB (default), so a single write never takes very long. Use a lower value if downloads are still cut, or ``0`` to turn it off.
+* ``--sync-interval``: the DDS writes the downloaded data to disk every 16 MiB (default), so a single write never takes very long. If downloads are still cut, try a lower value such as ``8``. Use ``0`` to turn it off.
 
 .. code-block:: 
 

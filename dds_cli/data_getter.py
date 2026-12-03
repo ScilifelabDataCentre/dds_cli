@@ -6,6 +6,7 @@
 
 # Standard library
 import contextlib
+import errno
 import logging
 import os
 import pathlib
@@ -36,6 +37,9 @@ import dds_cli.exceptions
 ###############################################################################
 
 LOG = logging.getLogger(__name__)
+
+# Errors that mean the file system does not support fdatasync / fsync.
+UNSUPPORTED_SYNC_ERRNOS = {errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP}
 
 ###############################################################################
 # CLASSES ########################################################### CLASSES #
@@ -376,7 +380,15 @@ class DataGetter(base.DDSBaseClass):
                             # disk, while nothing is read from the socket and the S3
                             # proxy closes the "idle" connection.
                             if sync_bytes and unsynced >= sync_bytes:
-                                self._sync_to_disk(new_file)
+                                if not self._sync_to_disk(new_file):
+                                    if self.sync_interval_mb:
+                                        LOG.warning(
+                                            "The destination file system does not support "
+                                            "writing data to disk on request. "
+                                            "Turning off --sync-interval."
+                                        )
+                                    self.sync_interval_mb = 0
+                                    sync_bytes = 0
                                 unsynced = 0
 
                 if cancelled:
@@ -498,9 +510,26 @@ class DataGetter(base.DDSBaseClass):
 
     @staticmethod
     def _sync_to_disk(file_obj):
-        """Write buffered data to disk. macOS has no fdatasync, fall back to fsync."""
+        """Write buffered data to disk.
+
+        Try fdatasync first (not on macOS), then fsync. Some file systems (for example
+        some FUSE or network mounts) do not support them.
+
+        Returns:
+            True if the data was synced, False if the file system does not support it.
+            Other errors (for example a full disk) are raised.
+        """
         file_obj.flush()
-        getattr(os, "fdatasync", os.fsync)(file_obj.fileno())
+        sync_functions = [getattr(os, "fdatasync", None), os.fsync]
+        for sync in filter(None, sync_functions):
+            try:
+                sync(file_obj.fileno())
+                return True
+            except OSError as err:
+                if err.errno not in UNSUPPORTED_SYNC_ERRNOS:
+                    raise
+                LOG.debug("%s is not supported here: %s", sync.__name__, err)
+        return False
 
     @staticmethod
     def _partial_size(file_local):

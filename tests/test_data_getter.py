@@ -2,7 +2,9 @@
 
 # IMPORTS ######################################################################
 
+import errno
 import logging
+import os
 import pathlib
 import threading
 import time
@@ -961,7 +963,9 @@ def test_get_syncs_to_disk_every_interval(monkeypatch, tmp_path):
     getter.sync_interval_mb = 1
 
     syncs = []
-    monkeypatch.setattr(DataGetter, "_sync_to_disk", staticmethod(syncs.append))
+    monkeypatch.setattr(
+        DataGetter, "_sync_to_disk", staticmethod(lambda f: syncs.append(f) or True)
+    )
     response = _response(headers={"Content-Length": str(5 * len(chunk))}, chunks=[chunk] * 5)
     monkeypatch.setattr("dds_cli.data_getter.requests.get", lambda *_, **__: response)
 
@@ -981,7 +985,9 @@ def test_get_sync_disabled_with_zero(monkeypatch, tmp_path):
     getter.sync_interval_mb = 0
 
     syncs = []
-    monkeypatch.setattr(DataGetter, "_sync_to_disk", staticmethod(syncs.append))
+    monkeypatch.setattr(
+        DataGetter, "_sync_to_disk", staticmethod(lambda f: syncs.append(f) or True)
+    )
     response = _response(headers={"Content-Length": str(3 * len(chunk))}, chunks=[chunk] * 3)
     monkeypatch.setattr("dds_cli.data_getter.requests.get", lambda *_, **__: response)
 
@@ -996,6 +1002,67 @@ def test_sync_to_disk_flushes_and_syncs(tmp_path):
         file_obj.write(b"data")
         DataGetter._sync_to_disk(file_obj)
     assert (tmp_path / "f").read_bytes() == b"data"
+
+
+def _raise_oserror(code):
+    def sync(_fd):
+        raise OSError(code, os.strerror(code))
+
+    return sync
+
+
+def test_sync_to_disk_falls_back_to_fsync(monkeypatch, tmp_path):
+    """If fdatasync is not supported, fsync is used."""
+    calls = []
+    monkeypatch.setattr(os, "fdatasync", _raise_oserror(errno.EINVAL), raising=False)
+    monkeypatch.setattr(os, "fsync", calls.append)
+    with (tmp_path / "f").open("wb") as file_obj:
+        assert DataGetter._sync_to_disk(file_obj) is True
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("code", [errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP])
+def test_sync_to_disk_not_supported(monkeypatch, tmp_path, code):
+    """If neither fdatasync nor fsync is supported, False is returned."""
+    monkeypatch.setattr(os, "fdatasync", _raise_oserror(code), raising=False)
+    monkeypatch.setattr(os, "fsync", _raise_oserror(code))
+    with (tmp_path / "f").open("wb") as file_obj:
+        assert DataGetter._sync_to_disk(file_obj) is False
+
+
+def test_sync_to_disk_raises_other_errors(monkeypatch, tmp_path):
+    """Real disk errors (for example a full disk) are not hidden."""
+    monkeypatch.setattr(os, "fdatasync", _raise_oserror(errno.ENOSPC), raising=False)
+    monkeypatch.setattr(os, "fsync", _raise_oserror(errno.ENOSPC))
+    with (tmp_path / "f").open("wb") as file_obj:
+        with pytest.raises(OSError):
+            DataGetter._sync_to_disk(file_obj)
+
+
+def test_get_turns_off_sync_when_not_supported(monkeypatch, tmp_path, caplog):
+    """If sync is not supported, the download goes on without it and warns once."""
+    file_path = tmp_path / "file.bin"
+    chunk = b"x" * (1024 * 1024)
+    getter = _prepare_data_getter("file.bin", download_path=file_path, size_stored=4 * len(chunk))
+    getter.sync_interval_mb = 1
+
+    syncs = []
+    monkeypatch.setattr(
+        DataGetter, "_sync_to_disk", staticmethod(lambda f: syncs.append(f) and False)
+    )
+    response = _response(headers={"Content-Length": str(4 * len(chunk))}, chunks=[chunk] * 4)
+    monkeypatch.setattr("dds_cli.data_getter.requests.get", lambda *_, **__: response)
+
+    with caplog.at_level(logging.WARNING):
+        downloaded, _ = DataGetter.get.__wrapped__(
+            getter, file="file.bin", progress=MagicMock(), task=1
+        )
+
+    assert downloaded is True
+    assert file_path.stat().st_size == 4 * len(chunk)
+    assert len(syncs) == 1  # tried once, then turned off
+    assert getter.sync_interval_mb == 0
+    assert caplog.text.count("Turning off --sync-interval") == 1
 
 
 # DECRYPT THREADS ##############################################################

@@ -2,6 +2,7 @@
 
 import numbers
 import pathlib
+import re
 import typing
 import http
 from typing import Dict, List, Union
@@ -116,10 +117,11 @@ def get_default_log_name(command: list, log_directory: pathlib.Path):
     # Remove leading - from options
     command_for_file_name = [i.lstrip("-") for i in command_for_file_name[1::]]
 
-    # Format log file path name to contain command
-    command_for_file_name: str = "dds_" + "_".join(command_for_file_name).replace("/", "_").replace(
-        "\\", "_"
-    )
+    # Format log file path name to contain command.
+    # Replace characters that are not allowed in file names on Windows (also / and \),
+    # e.g. the ':' in a destination like 'D:\data'.
+    command_for_file_name: str = "dds_" + "_".join(command_for_file_name)
+    command_for_file_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", command_for_file_name)
 
     # Include time stamp in file name
     timestamp_string: str = datetime.now().strftime("%Y%m%d-%H%M%S")

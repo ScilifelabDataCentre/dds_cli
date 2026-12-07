@@ -1788,8 +1788,11 @@ def put_data(
     required=False,
     type=click.IntRange(0, None),
     default=dds_cli.constants.DOWNLOAD_SYNC_INTERVAL_MB,
-    show_default=True,
-    help="Write downloaded data to disk every N MiB. 0 turns it off.",
+    help=(
+        "Write downloaded data to disk every N MiB, so a write to a slow disk "
+        "does not block for long. 0 turns it off. "
+        "Default: 16 on macOS, 0 (off) on Linux and Windows."
+    ),
 )
 @click.pass_obj
 def get_data(

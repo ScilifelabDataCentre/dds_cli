@@ -3,9 +3,11 @@
 # IMPORTS ######################################################################
 
 import errno
+import importlib
 import logging
 import os
 import pathlib
+import sys
 import threading
 import time
 import pytest
@@ -952,6 +954,18 @@ def test_get_bad_resume_then_same_size_is_not_progress(monkeypatch, tmp_path, no
 
 
 # DISK SYNC ####################################################################
+
+
+@pytest.mark.parametrize("platform, expected", [("darwin", 16), ("linux", 0), ("win32", 0)])
+def test_sync_interval_default_depends_on_platform(monkeypatch, platform, expected):
+    """The sync is on by default only on macOS."""
+    monkeypatch.setattr(sys, "platform", platform)
+    try:
+        importlib.reload(constants)
+        assert constants.DOWNLOAD_SYNC_INTERVAL_MB == expected
+    finally:
+        monkeypatch.undo()
+        importlib.reload(constants)
 
 
 def test_get_syncs_to_disk_every_interval(monkeypatch, tmp_path):

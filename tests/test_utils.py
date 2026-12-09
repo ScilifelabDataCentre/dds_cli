@@ -191,6 +191,25 @@ def test_perform_request_request_exception() -> None:
     assert "API Request failed.: The database seems to be down" in exc_info.value.args[0]
 
 
+def test_perform_request_ssl_error() -> None:
+    """A TLS verification failure is reported as such, not as the database being down."""
+    url: str = "https://localhost"
+    with Mocker() as request_mock:
+        request_mock.get(
+            url,
+            exc=requests.exceptions.SSLError("certificate verify failed: self-signed certificate"),
+        )
+        with raises(ApiRequestError) as exc_info:
+            perform_request(endpoint=url, headers={}, method="get")
+
+    message: str = exc_info.value.args[0]
+    assert message.startswith(
+        "API Request failed.: Could not verify the server's TLS/SSL certificate."
+    )
+    assert "self-signed certificate" in message
+    assert "database seems to be down" not in message
+
+
 def test_perform_request_api_response_error_internal_server_error() -> None:
     url: str = "http://localhost"
     response_json: Dict = {

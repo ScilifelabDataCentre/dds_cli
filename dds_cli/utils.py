@@ -251,7 +251,14 @@ def perform_request(
             status_code=response.status_code,
         )
     except requests.exceptions.RequestException as err:
-        if isinstance(err, requests.exceptions.ConnectionError):
+        # SSLError subclasses ConnectionError, so it must be checked first.
+        if isinstance(err, requests.exceptions.SSLError):
+            error_message += (
+                ": Could not verify the server's TLS/SSL certificate. "
+                "A proxy or firewall may be intercepting the connection, "
+                f"or the server's certificate may be misconfigured -- \n{err}"
+            )
+        elif isinstance(err, requests.exceptions.ConnectionError):
             error_message += f": The database seems to be down -- \n{err}"
         elif isinstance(err, requests.exceptions.Timeout):
             error_message += ": The request timed out."

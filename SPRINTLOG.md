@@ -626,4 +626,5 @@ _Empty sprint_
 ## 2026-11-23 - 2026-12-04
 
 - Bug: Implement download range resume ([#1010](https://github.com/ScilifelabDataCentre/dds_cli/pull/1010))
+- Feature: Add --sync-interval and --decrypt-threads for slow destination disks ([#1016](https://github.com/ScilifelabDataCentre/dds_cli/pull/1016))
 - Bug: Fix crash on Windows when the destination path has a drive letter (e.g. `-d D:\data`) ([#1018](https://github.com/ScilifelabDataCentre/dds_cli/pull/1018))

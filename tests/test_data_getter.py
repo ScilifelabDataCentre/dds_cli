@@ -2,8 +2,14 @@
 
 # IMPORTS ######################################################################
 
+import errno
+import importlib
 import logging
+import os
 import pathlib
+import sys
+import threading
+import time
 import pytest
 import requests
 from types import SimpleNamespace
@@ -945,3 +951,223 @@ def test_get_bad_resume_then_same_size_is_not_progress(monkeypatch, tmp_path, no
 
     assert downloaded is False
     assert len(calls) == 3
+
+
+# DISK SYNC ####################################################################
+
+
+@pytest.mark.parametrize("platform, expected", [("darwin", 16), ("linux", 0), ("win32", 0)])
+def test_sync_interval_default_depends_on_platform(monkeypatch, platform, expected):
+    """The sync is on by default only on macOS."""
+    monkeypatch.setattr(sys, "platform", platform)
+    try:
+        importlib.reload(constants)
+        assert constants.DOWNLOAD_SYNC_INTERVAL_MB == expected
+    finally:
+        monkeypatch.undo()
+        importlib.reload(constants)
+
+
+def test_get_syncs_to_disk_every_interval(monkeypatch, tmp_path):
+    """Data is written to disk every sync_interval_mb MiB."""
+    file_path = tmp_path / "file.bin"
+    mib = 1024 * 1024
+    chunk = b"x" * (mib // 2)
+    getter = _prepare_data_getter("file.bin", download_path=file_path, size_stored=5 * len(chunk))
+    getter.sync_interval_mb = 1
+
+    syncs = []
+    monkeypatch.setattr(
+        DataGetter, "_sync_to_disk", staticmethod(lambda f: syncs.append(f) or True)
+    )
+    response = _response(headers={"Content-Length": str(5 * len(chunk))}, chunks=[chunk] * 5)
+    monkeypatch.setattr("dds_cli.data_getter.requests.get", lambda *_, **__: response)
+
+    downloaded, _ = DataGetter.get.__wrapped__(
+        getter, file="file.bin", progress=MagicMock(), task=1
+    )
+
+    assert downloaded is True
+    assert len(syncs) == 2  # after 1 MiB and after 2 MiB, not after 2.5 MiB
+
+
+def test_get_sync_disabled_with_zero(monkeypatch, tmp_path):
+    """sync_interval_mb = 0 turns the sync off."""
+    file_path = tmp_path / "file.bin"
+    chunk = b"x" * (1024 * 1024)
+    getter = _prepare_data_getter("file.bin", download_path=file_path, size_stored=3 * len(chunk))
+    getter.sync_interval_mb = 0
+
+    syncs = []
+    monkeypatch.setattr(
+        DataGetter, "_sync_to_disk", staticmethod(lambda f: syncs.append(f) or True)
+    )
+    response = _response(headers={"Content-Length": str(3 * len(chunk))}, chunks=[chunk] * 3)
+    monkeypatch.setattr("dds_cli.data_getter.requests.get", lambda *_, **__: response)
+
+    DataGetter.get.__wrapped__(getter, file="file.bin", progress=MagicMock(), task=1)
+
+    assert syncs == []
+
+
+def test_sync_to_disk_flushes_and_syncs(tmp_path):
+    """_sync_to_disk works on this platform (fdatasync, or fsync on macOS)."""
+    with (tmp_path / "f").open("wb") as file_obj:
+        file_obj.write(b"data")
+        DataGetter._sync_to_disk(file_obj)
+    assert (tmp_path / "f").read_bytes() == b"data"
+
+
+def _raise_oserror(code):
+    def sync(_fd):
+        raise OSError(code, os.strerror(code))
+
+    return sync
+
+
+def test_sync_to_disk_falls_back_to_fsync(monkeypatch, tmp_path):
+    """If fdatasync is not supported, fsync is used."""
+    calls = []
+    monkeypatch.setattr(os, "fdatasync", _raise_oserror(errno.EINVAL), raising=False)
+    monkeypatch.setattr(os, "fsync", calls.append)
+    with (tmp_path / "f").open("wb") as file_obj:
+        assert DataGetter._sync_to_disk(file_obj) is True
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("code", [errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP])
+def test_sync_to_disk_not_supported(monkeypatch, tmp_path, code):
+    """If neither fdatasync nor fsync is supported, False is returned."""
+    monkeypatch.setattr(os, "fdatasync", _raise_oserror(code), raising=False)
+    monkeypatch.setattr(os, "fsync", _raise_oserror(code))
+    with (tmp_path / "f").open("wb") as file_obj:
+        assert DataGetter._sync_to_disk(file_obj) is False
+
+
+def test_sync_to_disk_raises_other_errors(monkeypatch, tmp_path):
+    """Real disk errors (for example a full disk) are not hidden."""
+    monkeypatch.setattr(os, "fdatasync", _raise_oserror(errno.ENOSPC), raising=False)
+    monkeypatch.setattr(os, "fsync", _raise_oserror(errno.ENOSPC))
+    with (tmp_path / "f").open("wb") as file_obj:
+        with pytest.raises(OSError):
+            DataGetter._sync_to_disk(file_obj)
+
+
+def test_get_turns_off_sync_when_not_supported(monkeypatch, tmp_path, caplog):
+    """If sync is not supported, the download goes on without it and warns once."""
+    file_path = tmp_path / "file.bin"
+    chunk = b"x" * (1024 * 1024)
+    getter = _prepare_data_getter("file.bin", download_path=file_path, size_stored=4 * len(chunk))
+    getter.sync_interval_mb = 1
+
+    syncs = []
+    monkeypatch.setattr(
+        DataGetter, "_sync_to_disk", staticmethod(lambda f: syncs.append(f) and False)
+    )
+    response = _response(headers={"Content-Length": str(4 * len(chunk))}, chunks=[chunk] * 4)
+    monkeypatch.setattr("dds_cli.data_getter.requests.get", lambda *_, **__: response)
+
+    with caplog.at_level(logging.WARNING):
+        downloaded, _ = DataGetter.get.__wrapped__(
+            getter, file="file.bin", progress=MagicMock(), task=1
+        )
+
+    assert downloaded is True
+    assert file_path.stat().st_size == 4 * len(chunk)
+    assert len(syncs) == 1  # tried once, then turned off
+    assert getter.sync_interval_mb == 0
+    assert caplog.text.count("Turning off --sync-interval") == 1
+
+
+# DECRYPT THREADS ##############################################################
+
+
+@pytest.mark.parametrize(
+    "decrypt_threads, num_threads, limit",
+    [(None, 4, None), (1, 4, 1), (2, 4, 2), (4, 4, None), (8, 4, None)],
+)
+def test_decrypt_limit(decrypt_threads, num_threads, limit):
+    """A limit is only set when it is lower than the number of downloads."""
+    semaphore = DataGetter._decrypt_limit(decrypt_threads, num_threads)
+    if limit is None:
+        assert semaphore is None
+    else:
+        assert semaphore._value == limit
+
+
+def _getter_for_decrypt(monkeypatch, tmp_path, file_names, decrypt_semaphore):
+    """A getter where get() succeeds and decryption records how many run at the same time."""
+    getter = DataGetter.__new__(DataGetter)
+    getter.silent = True
+    getter.verify_checksum = False
+    getter.stop_doing = False
+    getter.break_on_fail = False
+    getter.keys = None
+    getter.decrypt_semaphore = decrypt_semaphore
+    getter.dds_directory = SimpleNamespace(directories={"FILES": tmp_path})
+    getter.status = {name: {"cancel": False, "started": False} for name in file_names}
+    getter.filehandler = SimpleNamespace(
+        data={
+            name: {
+                "path_downloaded": tmp_path / f"{name}.enc",
+                "name_in_db": name,
+                "size_stored": 4,
+                "size_original": 4,
+                "public_key": None,
+                "salt": None,
+                "compressed": False,
+            }
+            for name in file_names
+        },
+    )
+    for name in file_names:
+        (tmp_path / f"{name}.enc").write_bytes(b"data")
+    getter.get = MagicMock(return_value=(True, ""))
+    getter.update_db = MagicMock(return_value=(True, ""))
+
+    running = {"now": 0, "max": 0}
+    lock = threading.Lock()
+
+    def write_file(chunks, outfile, **_):
+        with lock:
+            running["now"] += 1
+            running["max"] = max(running["max"], running["now"])
+        time.sleep(0.2)
+        pathlib.Path(outfile).write_bytes(b"data")
+        with lock:
+            running["now"] -= 1
+        return True, ""
+
+    getter.filehandler.write_file = write_file
+    monkeypatch.setattr("dds_cli.data_getter.fe.Decryptor", MagicMock())
+    return getter, running
+
+
+@pytest.mark.parametrize("decrypt_threads, expected_max", [(None, 3), (1, 1), (2, 2)])
+def test_download_and_verify_limits_parallel_decryption(
+    monkeypatch, tmp_path, decrypt_threads, expected_max
+):
+    """With a decrypt limit, no more than that many files are decrypted at the same time."""
+    names = [str(tmp_path / f"file{i}") for i in range(3)]
+    getter, running = _getter_for_decrypt(
+        monkeypatch, tmp_path, names, DataGetter._decrypt_limit(decrypt_threads, len(names))
+    )
+
+    results = []
+    threads = [
+        threading.Thread(
+            target=lambda n=name: results.append(
+                DataGetter.download_and_verify.__wrapped__.__wrapped__(
+                    getter, file=n, progress=MagicMock()
+                )
+            )
+        )
+        for name in names
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert results == [(True, "")] * len(names)
+    assert running["max"] == expected_max

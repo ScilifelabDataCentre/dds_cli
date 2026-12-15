@@ -178,6 +178,7 @@ Command documentation and guide
 
    Welcome page <self>
    installation_epigenica
+   download_guide_epigenica
    password
    examples
    dds (Main command) <main>

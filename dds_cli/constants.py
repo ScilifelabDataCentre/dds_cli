@@ -6,6 +6,8 @@ make it easier to maintain.
 TODO: Move other constants here from __init__.py.
 """
 
+import sys
+
 # perform_request_with_retry retries once on an answer with one of these status codes
 # AND without a JSON body (NonJsonResponseError). Such an answer comes from the proxy
 # (Traefik), not from the DDS API: a 502 there usually means the backend closed an idle
@@ -31,6 +33,14 @@ DOWNLOAD_MAX_RETRIES = 7
 DOWNLOAD_BACKOFF_FACTOR = 2
 DOWNLOAD_INITIAL_WAIT = 1  # seconds
 
+# Write downloaded data to disk every N MiB (0 = never).
+# On macOS this keeps the OS write cache small, so a single disk write does not block
+# for minutes while the network connection is idle (the S3 proxy closes idle
+# connections). Linux already slows down writers in short steps when the cache is full,
+# and there a sync of a busy disk can itself take longer than the idle timeout.
+# Windows is not tested. So the sync is on by default only on macOS.
+DOWNLOAD_SYNC_INTERVAL_MB = 16 if sys.platform == "darwin" else 0
+
 # Import these constants when using '*'
 __all__ = [
     "API_NON_JSON_RETRY_STATUS_CODES",
@@ -40,4 +50,5 @@ __all__ = [
     "DOWNLOAD_MAX_RETRIES",
     "DOWNLOAD_BACKOFF_FACTOR",
     "DOWNLOAD_INITIAL_WAIT",
+    "DOWNLOAD_SYNC_INTERVAL_MB",
 ]

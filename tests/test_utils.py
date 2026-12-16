@@ -35,6 +35,7 @@ from dds_cli.utils import (
     create_table,
     delete_folder,
     format_api_response,
+    get_default_log_name,
     get_deletion_confirmation,
     get_json_response,
     get_required_in_response,
@@ -189,6 +190,25 @@ def test_perform_request_request_exception() -> None:
 
     assert len(exc_info.value.args) == 1
     assert "API Request failed.: The database seems to be down" in exc_info.value.args[0]
+
+
+def test_perform_request_ssl_error() -> None:
+    """A TLS verification failure is reported as such, not as the database being down."""
+    url: str = "https://localhost"
+    with Mocker() as request_mock:
+        request_mock.get(
+            url,
+            exc=requests.exceptions.SSLError("certificate verify failed: self-signed certificate"),
+        )
+        with raises(ApiRequestError) as exc_info:
+            perform_request(endpoint=url, headers={}, method="get")
+
+    message: str = exc_info.value.args[0]
+    assert message.startswith(
+        "API Request failed.: Could not verify the server's TLS/SSL certificate."
+    )
+    assert "self-signed certificate" in message
+    assert "database seems to be down" not in message
 
 
 def test_perform_request_api_response_error_internal_server_error() -> None:
@@ -627,3 +647,39 @@ def test_delete_folder_folder(fs: FakeFilesystem) -> None:
     assert Path("folder").is_dir()
     delete_folder("folder")
     assert not Path("folder").is_dir()
+
+
+# get_default_log_name
+
+
+@pytest.mark.parametrize(
+    "destination, expected",
+    [
+        (r"D:\data", "dds_data_get_p_project_a_d_D__data_"),
+        ("/mnt/disk/data", "dds_data_get_p_project_a_d__mnt_disk_data_"),
+        ('a<b>c"d|e?f*g', "dds_data_get_p_project_a_d_a_b_c_d_e_f_g_"),
+        ("data", "dds_data_get_p_project_a_d_data_"),
+    ],
+)
+def test_get_default_log_name_no_invalid_characters(destination, expected, tmp_path):
+    """The log file name has no characters that Windows does not allow (e.g. ':')."""
+    command = ["dds", "data", "get", "-p", "project", "-a", "-d", destination]
+    log_file = Path(get_default_log_name(command=command, log_directory=tmp_path))
+
+    assert log_file.parent == tmp_path
+    assert log_file.name.startswith(expected)
+    assert log_file.suffix == ".log"
+    assert not any(char in log_file.name for char in '<>:"/\\|?*')
+
+    # The file can be created (this failed on Windows with a ':' in the name)
+    log_file.touch()
+    assert log_file.exists()
+
+
+def test_get_default_log_name_hides_source(tmp_path):
+    """The source path is not part of the log file name."""
+    command = ["dds", "data", "put", "-p", "project", "-s", r"C:\secret\folder"]
+    log_file = Path(get_default_log_name(command=command, log_directory=tmp_path))
+
+    assert log_file.name.startswith("dds_data_put_p_project_s_x_")
+    assert "secret" not in log_file.name
